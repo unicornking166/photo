@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>SmartAI 图片处理系统</title>
+    
+    <script src="./vue.js"></script>
+    
+    <link href="./element.css" rel="stylesheet">
+    
+    <script src="./element.js"></script>
+    
+    <script src="./obs.js"></script>
+    
+    <style>
+        body { background-color: #f0f2f5; font-family: 'Helvetica Neue', Helvetica, 'PingFang SC', sans-serif; }
+        .container { max-width: 800px; margin: 50px auto; padding: 20px; background: white; border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
+        .header { text-align: center; margin-bottom: 40px; }
+        .header h1 { color: #303133; font-weight: 700; }
+        .upload-area { border: 2px dashed #d9d9d9; border-radius: 6px; padding: 40px; text-align: center; cursor: pointer; transition: all 0.3s; }
+        .upload-area:hover { border-color: #409EFF; }
+        .preview-box { margin-top: 30px; display: flex; justify-content: space-between; gap: 20px; }
+        .img-card { flex: 1; text-align: center; background: #fafafa; padding: 10px; border-radius: 8px; }
+        .img-card img { max-width: 100%; border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+        .status-text { margin-top: 10px; font-weight: bold; color: #67C23A; }
+    </style>
+</head>
+<body>
+
+<div id="app" class="container">
+    <div class="header">
+        <h1>📸 SmartAI 智能图像处理系统</h1>
+        <p>Serverless 驱动 | 自动识别 | 智能水印</p>
+    </div>
+
+    <div class="upload-area" @click="triggerUpload" v-loading="loading">
+        <i class="el-icon-upload" style="font-size: 48px; color: #909399;"></i>
+        <div v-if="!uploading">点击选择图片上传 (JPG/PNG)</div>
+        <div v-else>正在上传并处理... 请稍候</div>
+        <input type="file" ref="fileInput" @change="handleFileChange" style="display: none" accept="image/*">
+    </div>
+
+    <div class="preview-box" v-if="originalImage || resultImage">
+        <div class="img-card" v-if="originalImage">
+            <h3>原始图片</h3>
+            <img :src="originalImage" alt="Original">
+        </div>
+
+        <div class="img-card" v-if="resultImage">
+            <h3>处理结果 (AI水印)</h3>
+            <img :src="resultImage" alt="Result">
+            <div class="status-text">✨ 处理完成</div>
+            <el-button type="primary" size="small" style="margin-top:10px" @click="downloadImage">下载图片</el-button>
+        </div>
+        
+        <div class="img-card" v-if="uploading && !resultImage" v-loading="true" element-loading-text="AI 正在思考...">
+            <h3>AI 处理中...</h3>
+            <div style="height: 200px; background: #eee;"></div>
+        </div>
+    </div>
+</div>
+
+<script>
+    const { createApp, ref } = Vue;
+    const { ElMessage } = ElementPlus;
+
+    // ================= 配置区域 (请修改这里) =================
+    const CONFIG = {
+        ak: 'HPUA7WRFJFPIUWSRYZ1N',               // ⚠️ 安全警告：仅供演示，生产环境请勿暴露
+        sk: 'a11u5fNpqHKo7yH9VPU4befiOF1nwG4FOcfgMvfr',               // ⚠️ 安全警告：仅供演示，生产环境请勿暴露
+        server: 'https://obs.cn-north-4.myhuaweicloud.com', // 你的OBS地址
+        inputBucket: 'my-image-input-001',      // 例如 my-input-bucket
+        outputBucket: 'my-image-output-001'      // 例如 my-output-bucket
+    };
+    // =======================================================
+
+    const app = createApp({
+        setup() {
+            const fileInput = ref(null);
+            const originalImage = ref('');
+            const resultImage = ref('');
+            const uploading = ref(false);
+            const loading = ref(false);
+
+            // 初始化 OBS 客户端
+            const obs = new ObsClient({
+                access_key_id: CONFIG.ak,
+                secret_access_key: CONFIG.sk,
+                server: CONFIG.server
+            });
+
+            const triggerUpload = () => fileInput.value.click();
+
+            const handleFileChange = async (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+
+                uploading.value = true;
+                
+                // 1. 本地预览
+                originalImage.value = URL.createObjectURL(file);
+                resultImage.value = ''; // 清空上次结果
+
+                try {
+                    // 2. 上传到输入桶
+                    const key = file.name; // 建议加上时间戳防重名: Date.now() + '_' + file.name
+                    await obs.putObject({
+                        Bucket: CONFIG.inputBucket,
+                        Key: key,
+                        SourceFile: file
+                    });
+                    
+                    ElMessage.success('上传成功，AI正在介入...');
+
+                    // 3. 轮询输出桶，等待结果生成
+                    // 你的后端生成的文件名是 "VCG_" + 原文件名
+                    const resultKey = `VCG_${key}`; 
+                    pollResult(resultKey);
+
+                } catch (err) {
+                    console.error(err);
+                    ElMessage.error('上传失败: ' + err.Message);
+                    uploading.value = false;
+                }
+            };
+
+            // 轮询逻辑：每隔 2 秒去输出桶看看文件生成了没
+            const pollResult = (key) => {
+                let attempts = 0;
+                const maxAttempts = 20; // 最多轮询 40秒
+
+                const interval = setInterval(async () => {
+                    attempts++;
+                    try {
+                        // 尝试获取对象元数据，检查文件是否存在
+                        // 这里我们直接生成签名URL，如果加载成功说明文件存在
+                        const res = obs.createSignedUrlSync({
+                            Method: 'GET',
+                            Bucket: CONFIG.outputBucket,
+                            Key: key,
+                            Expires: 3600
+                        });
+
+                        // 尝试预加载图片
+                        const img = new Image();
+                        img.onload = () => {
+                            clearInterval(interval);
+                            resultImage.value = res.SignedUrl;
+                            uploading.value = false;
+                            ElMessage.success('处理完成！');
+                        };
+                        img.onerror = () => {
+                            // 图片还没生成好，继续等待
+                            console.log(`等待生成中... (${attempts})`);
+                        };
+                        img.src = res.SignedUrl;
+
+                    } catch (e) {
+                        console.log("轮询中...");
+                    }
+
+                    if (attempts >= maxAttempts) {
+                        clearInterval(interval);
+                        uploading.value = false;
+                        ElMessage.warning('处理超时，请稍后去OBS查看。');
+                    }
+                }, 2000);
+            };
+
+            const downloadImage = () => {
+                window.open(resultImage.value);
+            }
+
+            return {
+                fileInput, originalImage, resultImage, uploading, loading,
+                triggerUpload, handleFileChange, downloadImage
+            };
+        }
+    });
+
+    app.use(ElementPlus);
+    app.mount('#app');
+</script>
+</body>
+</html>
